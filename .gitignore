@@ -1,0 +1,11 @@
+.build/
+dist/
+.DS_Store
+.swiftpm/
+.agents/
+.codex/
+xcuserdata/
+DerivedData/
+*.dSYM
+*.dmg
+*.zip
