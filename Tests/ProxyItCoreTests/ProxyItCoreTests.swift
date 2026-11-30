@@ -5,6 +5,7 @@ private final class RunningAppFixture: RunningAppInstance {
     var isTerminated = false
     var terminationRequested = false
     var allowTermination = true
+    var activated = false
 
     func terminate() -> Bool {
         terminationRequested = true
@@ -12,7 +13,7 @@ private final class RunningAppFixture: RunningAppInstance {
         isTerminated = true
         return true
     }
-    func activateForLaunch() {}
+    func activateForLaunch() { activated = true }
 }
 
 final class ProxyItCoreTests: XCTestCase {
@@ -45,6 +46,33 @@ final class ProxyItCoreTests: XCTestCase {
         XCTAssertNil(environment["HTTP_PROXY"])
         XCTAssertNil(environment["https_proxy"])
         XCTAssertEqual(environment["all_proxy"], "socks5://[::1]:1080")
+    }
+
+    func testOpenConfigurationEnvironmentOverlayAndStaleClearing() throws {
+        let profile = Profile(name: "SOCKS", http: "", socks: "socks5://[::1]:1080/")
+        let settings = try LaunchSettings(profile: profile)
+
+        let cleanOverlay = settings.openConfigurationEnvironment(inheriting: ["PATH": "/usr/bin"])
+        XCTAssertEqual(cleanOverlay, settings.proxyEnvironment)
+
+        let dirtyOriginal = [
+            "HTTP_PROXY": "old",
+            "https_proxy": "old",
+            "ELECTRON_RUN_AS_NODE": "1",
+            "PATH": "/usr/bin"
+        ]
+        let overlay = settings.openConfigurationEnvironment(inheriting: dirtyOriginal)
+        XCTAssertEqual(overlay["HTTP_PROXY"], "")
+        XCTAssertEqual(overlay["https_proxy"], "")
+        XCTAssertEqual(overlay["ELECTRON_RUN_AS_NODE"], "")
+        XCTAssertEqual(overlay["all_proxy"], "socks5://[::1]:1080")
+        XCTAssertEqual(overlay["ALL_PROXY"], "socks5://[::1]:1080")
+        XCTAssertEqual(overlay["no_proxy"], "localhost,127.0.0.1,::1")
+        XCTAssertEqual(overlay["NO_PROXY"], "localhost,127.0.0.1,::1")
+        XCTAssertEqual(overlay["PROXYIT_PROFILE"], "SOCKS")
+        XCTAssertNil(overlay["PATH"])
+        XCTAssertNil(overlay["http_proxy"])
+        XCTAssertNil(overlay["HTTPS_PROXY"])
     }
 
     func testHTTPSOverrideAndSocksFallback() throws {
@@ -216,32 +244,48 @@ final class ProxyItCoreTests: XCTestCase {
 
     @MainActor
     func testAlreadyRunningRequiresConfirmationBeforeLaunching() async throws {
-        let app = try fixtureBundle(in: temporaryDirectory(), script: "#!/bin/sh\ntouch \"${0%/*}/launched\"\nexit 1\n")
+        let app = try fixtureBundle(in: temporaryDirectory())
         var config = Configuration()
         config.chatgptPath = app.path
         let instance = RunningAppFixture()
-        let launcher = AppLauncher(runningApplications: { _ in [instance] })
+        var launchedRequest: AppLaunchRequest?
+        let launcher = AppLauncher(
+            runningApplications: { _ in [instance] },
+            openApplication: { request in
+                launchedRequest = request
+                return RunningAppFixture()
+            },
+            postLaunchDelayNanoseconds: 0
+        )
         do {
             try await launcher.launch(app: .chatgpt, configuration: config, restart: false)
             XCTFail("An existing instance must require user confirmation")
         } catch {
             XCTAssertEqual(error as? AppLaunchError, .alreadyRunning(.chatgpt))
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/launched").path))
+        XCTAssertNil(launchedRequest)
         XCTAssertFalse(instance.terminationRequested)
     }
 
     @MainActor
     func testAppStartingBetweenChecksAlsoRequiresConfirmation() async throws {
-        let app = try fixtureBundle(in: temporaryDirectory(), script: "#!/bin/sh\ntouch \"${0%/*}/launched\"\nexit 1\n")
+        let app = try fixtureBundle(in: temporaryDirectory())
         var config = Configuration()
         config.chatgptPath = app.path
         var checks = 0
         let instance = RunningAppFixture()
-        let launcher = AppLauncher(runningApplications: { _ in
-            checks += 1
-            return checks == 1 ? [] : [instance]
-        })
+        var launchedRequest: AppLaunchRequest?
+        let launcher = AppLauncher(
+            runningApplications: { _ in
+                checks += 1
+                return checks == 1 ? [] : [instance]
+            },
+            openApplication: { request in
+                launchedRequest = request
+                return RunningAppFixture()
+            },
+            postLaunchDelayNanoseconds: 0
+        )
         do {
             try await launcher.launch(app: .chatgpt, configuration: config, restart: false)
             XCTFail("A newly running instance must not be replaced without confirmation")
@@ -249,31 +293,52 @@ final class ProxyItCoreTests: XCTestCase {
             XCTAssertEqual(error as? AppLaunchError, .alreadyRunning(.chatgpt))
         }
         XCTAssertEqual(checks, 2)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/launched").path))
+        XCTAssertNil(launchedRequest)
         XCTAssertFalse(instance.terminationRequested)
     }
 
     @MainActor
     func testConfirmedRestartQuitsBeforeStartingNewProcess() async throws {
-        let app = try fixtureBundle(in: temporaryDirectory(), script: "#!/bin/sh\ntouch \"${0%/*}/launched\"\n/bin/sleep 2\n")
+        let app = try fixtureBundle(in: temporaryDirectory())
         var config = Configuration()
         config.chatgptPath = app.path
-        let instance = RunningAppFixture()
-        let launcher = AppLauncher(runningApplications: { _ in [instance] })
+        let existingInstance = RunningAppFixture()
+        let newInstance = RunningAppFixture()
+        var wasTerminatedBeforeLaunch = false
+        var launchedRequest: AppLaunchRequest?
+        let launcher = AppLauncher(
+            runningApplications: { _ in [existingInstance] },
+            openApplication: { request in
+                wasTerminatedBeforeLaunch = existingInstance.isTerminated
+                launchedRequest = request
+                return newInstance
+            },
+            postLaunchDelayNanoseconds: 0
+        )
         try await launcher.launch(app: .chatgpt, configuration: config, restart: true)
-        XCTAssertTrue(instance.terminationRequested)
-        XCTAssertTrue(instance.isTerminated)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/launched").path))
+        XCTAssertTrue(existingInstance.terminationRequested)
+        XCTAssertTrue(existingInstance.isTerminated)
+        XCTAssertTrue(wasTerminatedBeforeLaunch)
+        XCTAssertEqual(launchedRequest?.bundleURL, app.resolvingSymlinksInPath())
+        XCTAssertTrue(newInstance.activated)
     }
 
     @MainActor
     func testDeclinedTerminationAbortsRestartWithoutLaunching() async throws {
-        let app = try fixtureBundle(in: temporaryDirectory(), script: "#!/bin/sh\ntouch \"${0%/*}/launched\"\n/bin/sleep 2\n")
+        let app = try fixtureBundle(in: temporaryDirectory())
         var config = Configuration()
         config.chatgptPath = app.path
         let instance = RunningAppFixture()
         instance.allowTermination = false
-        let launcher = AppLauncher(runningApplications: { _ in [instance] })
+        var launchedRequest: AppLaunchRequest?
+        let launcher = AppLauncher(
+            runningApplications: { _ in [instance] },
+            openApplication: { request in
+                launchedRequest = request
+                return RunningAppFixture()
+            },
+            postLaunchDelayNanoseconds: 0
+        )
         do {
             try await launcher.launch(app: .chatgpt, configuration: config, restart: true)
             XCTFail("Refused termination must abort restart")
@@ -282,7 +347,7 @@ final class ProxyItCoreTests: XCTestCase {
         }
         XCTAssertTrue(instance.terminationRequested)
         XCTAssertFalse(instance.isTerminated)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/launched").path))
+        XCTAssertNil(launchedRequest)
     }
 
     @MainActor
@@ -292,35 +357,62 @@ final class ProxyItCoreTests: XCTestCase {
         config.chatgptPath = app.path
         config.profiles[0].http = "invalid-proxy"
         let instance = RunningAppFixture()
-        let launcher = AppLauncher(runningApplications: { _ in [instance] })
+        var launchedRequest: AppLaunchRequest?
+        let launcher = AppLauncher(
+            runningApplications: { _ in [instance] },
+            openApplication: { request in
+                launchedRequest = request
+                return RunningAppFixture()
+            },
+            postLaunchDelayNanoseconds: 0
+        )
         do {
             try await launcher.launch(app: .chatgpt, configuration: config, restart: true)
             XCTFail("An invalid configuration must be rejected before quitting")
         } catch {
             XCTAssertFalse(instance.terminationRequested)
+            XCTAssertNil(launchedRequest)
         }
     }
 
     @MainActor
     func testLauncherPassesArgumentsAndEnvironmentToFixture() async throws {
-        let directory = try temporaryDirectory()
-        // The fixture locates its capture file without interpolating a path into shell code.
-        let fixtureScript = "#!/bin/sh\n/usr/bin/printf '%s\\n' \"$@\" \"$http_proxy\" \"$PROXYIT_PROFILE\" > \"${0%/*}/capture.txt\"\n/bin/sleep 2\n"
-        let app = try fixtureBundle(in: directory, script: fixtureScript)
+        let app = try fixtureBundle(in: temporaryDirectory())
         var config = Configuration()
         config.chatgptPath = app.path
-        try await AppLauncher().launch(app: .chatgpt, configuration: config, restart: false)
-        let result = try String(contentsOf: app.appendingPathComponent("Contents/MacOS/capture.txt"), encoding: .utf8)
-        XCTAssertTrue(result.contains("--proxy-server=http=http://127.0.0.1:7890;https=http://127.0.0.1:7890"))
-        XCTAssertTrue(result.contains("--proxy-bypass-list=localhost;*.localhost;127.0.0.1;[::1]"))
-        XCTAssertTrue(result.contains(config.selectedProfile!.name))
+        let launchedApp = RunningAppFixture()
+        var capturedRequest: AppLaunchRequest?
+        let launcher = AppLauncher(
+            runningApplications: { _ in [] },
+            openApplication: { request in
+                capturedRequest = request
+                return launchedApp
+            },
+            environmentProvider: { ["HTTP_PROXY": "stale", "ELECTRON_RUN_AS_NODE": "1", "PATH": "/usr/bin"] },
+            postLaunchDelayNanoseconds: 0
+        )
+        try await launcher.launch(app: .chatgpt, configuration: config, restart: false)
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.bundleURL, app.resolvingSymlinksInPath())
+        XCTAssertEqual(request.arguments, [
+            "--proxy-server=http=http://127.0.0.1:7890;https=http://127.0.0.1:7890",
+            "--proxy-bypass-list=localhost;*.localhost;127.0.0.1;[::1]"
+        ])
+        XCTAssertEqual(request.environment["http_proxy"], "http://127.0.0.1:7890")
+        XCTAssertEqual(request.environment["HTTP_PROXY"], "http://127.0.0.1:7890")
+        XCTAssertEqual(request.environment["https_proxy"], "http://127.0.0.1:7890")
+        XCTAssertEqual(request.environment["PROXYIT_PROFILE"], config.selectedProfile?.name)
+        XCTAssertEqual(request.environment["ELECTRON_RUN_AS_NODE"], "")
+        XCTAssertNil(request.environment["PATH"])
+        XCTAssertTrue(request.activates)
+        XCTAssertTrue(request.createsNewApplicationInstance)
+        XCTAssertFalse(request.allowsRunningApplicationSubstitution)
+        XCTAssertTrue(launchedApp.activated)
     }
 
     @MainActor
     func testOneOffProfileOverridesConfiguredDefaultWithoutMutatingConfiguration() async throws {
-        let directory = try temporaryDirectory()
-        let fixtureScript = "#!/bin/sh\n/usr/bin/printf '%s\\n' \"$@\" \"$http_proxy\" \"$PROXYIT_PROFILE\" > \"${0%/*}/capture.txt\"\n/bin/sleep 2\n"
-        let app = try fixtureBundle(in: directory, script: fixtureScript)
+        let app = try fixtureBundle(in: temporaryDirectory())
         let globalDefault = Profile(name: "全局默认", http: "http://127.0.0.1:7890")
         let appFixed = Profile(name: "应用默认", http: "http://127.0.0.1:8890")
         let oneOff = Profile(name: "临时切换", http: "http://127.0.0.1:9990")
@@ -331,10 +423,20 @@ final class ProxyItCoreTests: XCTestCase {
         let prepared = try PreparedLaunch(app: .chatgpt, configuration: config, profile: oneOff)
         XCTAssertEqual(prepared.settings.arguments[0], "--proxy-server=http=http://127.0.0.1:9990;https=http://127.0.0.1:9990")
 
-        try await AppLauncher().launch(app: .chatgpt, configuration: config, profile: oneOff, restart: false)
-        let result = try String(contentsOf: app.appendingPathComponent("Contents/MacOS/capture.txt"), encoding: .utf8)
-        XCTAssertTrue(result.contains("http://127.0.0.1:9990"))
-        XCTAssertTrue(result.contains("临时切换"))
+        var capturedRequest: AppLaunchRequest?
+        let launcher = AppLauncher(
+            runningApplications: { _ in [] },
+            openApplication: { request in
+                capturedRequest = request
+                return RunningAppFixture()
+            },
+            environmentProvider: { [:] },
+            postLaunchDelayNanoseconds: 0
+        )
+        try await launcher.launch(app: .chatgpt, configuration: config, profile: oneOff, restart: false)
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.environment["http_proxy"], "http://127.0.0.1:9990")
+        XCTAssertEqual(request.environment["PROXYIT_PROFILE"], "临时切换")
         XCTAssertEqual(config.selectedProfileID, globalDefault.id)
         XCTAssertEqual(config.chatgptProfileID, appFixed.id)
     }
@@ -344,11 +446,32 @@ final class ProxyItCoreTests: XCTestCase {
         let app = try fixtureBundle(in: temporaryDirectory())
         var config = Configuration()
         config.chatgptPath = app.path
+
+        let exitedApp = RunningAppFixture()
+        exitedApp.isTerminated = true
+        let exitedLauncher = AppLauncher(
+            runningApplications: { _ in [] },
+            openApplication: { _ in exitedApp },
+            postLaunchDelayNanoseconds: 0
+        )
         do {
-            try await AppLauncher().launch(app: .chatgpt, configuration: config, restart: false)
+            try await exitedLauncher.launch(app: .chatgpt, configuration: config, restart: false)
             XCTFail("An immediately failing executable must not be reported as launched")
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("启动时退出"))
+        }
+
+        let throwingLauncher = AppLauncher(
+            runningApplications: { _ in [] },
+            openApplication: { _ in throw NSError(domain: "LaunchTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "LaunchServices rejected"]) },
+            postLaunchDelayNanoseconds: 0
+        )
+        do {
+            try await throwingLauncher.launch(app: .chatgpt, configuration: config, restart: false)
+            XCTFail("An openApplication failure must be reported")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("无法启动 ChatGPT"))
+            XCTAssertTrue(error.localizedDescription.contains("LaunchServices rejected"))
         }
     }
 

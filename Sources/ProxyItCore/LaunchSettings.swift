@@ -34,6 +34,17 @@ public struct LaunchSettings {
         return environment
     }
 
+    /// Environment overlay for `NSWorkspace.OpenConfiguration.environment`.
+    /// LaunchServices merges this onto the caller's inherited environment, so any stale
+    /// proxy or Electron override keys present in `original` are cleared to empty strings.
+    public func openConfigurationEnvironment(inheriting original: [String: String]) -> [String: String] {
+        var environment = proxyEnvironment
+        for key in Self.proxyKeys + ["ELECTRON_RUN_AS_NODE"] where environment[key] == nil && original[key] != nil {
+            environment[key] = ""
+        }
+        return environment
+    }
+
     private static func matches(_ value: String, _ pattern: String) -> Bool {
         value.range(of: pattern, options: .regularExpression) != nil
     }

@@ -87,16 +87,49 @@ extension NSRunningApplication: RunningAppInstance {
     func activateForLaunch() { activate(options: [.activateIgnoringOtherApps]) }
 }
 
+struct AppLaunchRequest: Equatable {
+    let bundleURL: URL
+    let arguments: [String]
+    let environment: [String: String]
+    let activates: Bool
+    let createsNewApplicationInstance: Bool
+    let allowsRunningApplicationSubstitution: Bool
+}
+
 @MainActor
 public final class AppLauncher {
     private let runningApplications: (String) -> [any RunningAppInstance]
+    private let openApplication: (AppLaunchRequest) async throws -> any RunningAppInstance
+    private let environmentProvider: () -> [String: String]
+    private let postLaunchDelayNanoseconds: UInt64
 
     public init() {
         runningApplications = { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
+        openApplication = Self.openViaWorkspace
+        environmentProvider = { ProcessInfo.processInfo.environment }
+        postLaunchDelayNanoseconds = 1_000_000_000
     }
 
-    init(runningApplications: @escaping (String) -> [any RunningAppInstance]) {
+    init(
+        runningApplications: @escaping (String) -> [any RunningAppInstance],
+        openApplication: @escaping (AppLaunchRequest) async throws -> any RunningAppInstance = AppLauncher.openViaWorkspace,
+        environmentProvider: @escaping () -> [String: String] = { ProcessInfo.processInfo.environment },
+        postLaunchDelayNanoseconds: UInt64 = 1_000_000_000
+    ) {
         self.runningApplications = runningApplications
+        self.openApplication = openApplication
+        self.environmentProvider = environmentProvider
+        self.postLaunchDelayNanoseconds = postLaunchDelayNanoseconds
+    }
+
+    private static func openViaWorkspace(_ request: AppLaunchRequest) async throws -> any RunningAppInstance {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = request.activates
+        configuration.createsNewApplicationInstance = request.createsNewApplicationInstance
+        configuration.allowsRunningApplicationSubstitution = request.allowsRunningApplicationSubstitution
+        configuration.arguments = request.arguments
+        configuration.environment = request.environment
+        return try await NSWorkspace.shared.openApplication(at: request.bundleURL, configuration: configuration)
     }
 
     public func isRunning(app: TargetApp, configuration: Configuration) throws -> Bool {
@@ -123,22 +156,37 @@ public final class AppLauncher {
         guard !runningApplications(prepared.bundleID).contains(where: { !$0.isTerminated }) else {
             throw AppLaunchError.alreadyRunning(app)
         }
-        // Launch the bundle executable directly so environment replacement is explicit.
-        let process = Process()
-        process.executableURL = prepared.executableURL
-        process.arguments = prepared.settings.arguments
-        process.environment = prepared.settings.environment(inheriting: ProcessInfo.processInfo.environment)
-        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.qualityOfService = .userInitiated
-        try process.run()
-        try await Task.sleep(nanoseconds: 1_000_000_000)
+        // Launch through LaunchServices rather than spawning a child Process directly so macOS TCC
+        // attributes permissions (e.g., Screen Recording) to the target app instead of ProxyIt.
+        let request = AppLaunchRequest(
+            bundleURL: prepared.bundleURL,
+            arguments: prepared.settings.arguments,
+            environment: prepared.settings.openConfigurationEnvironment(inheriting: environmentProvider()),
+            activates: true,
+            createsNewApplicationInstance: true,
+            allowsRunningApplicationSubstitution: false
+        )
+        let launched: any RunningAppInstance
+        do {
+            launched = try await openApplication(request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as ProxyItError {
+            throw error
+        } catch {
+            throw ProxyItError("无法启动 \(app.name)：\(error.localizedDescription)")
+        }
+        if postLaunchDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: postLaunchDelayNanoseconds)
+        }
         let running = runningApplications(prepared.bundleID).filter { !$0.isTerminated }
-        if !process.isRunning && (process.terminationStatus != 0 || running.isEmpty) {
+        if launched.isTerminated && running.isEmpty {
             throw ProxyItError("\(app.name) 在启动时退出，请检查应用及代理配置。")
         }
-        running.first?.activateForLaunch()
+        if !launched.isTerminated {
+            launched.activateForLaunch()
+        } else {
+            running.first?.activateForLaunch()
+        }
     }
 }
